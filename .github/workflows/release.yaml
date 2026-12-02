@@ -51,6 +51,34 @@ jobs:
             lib_subpath: aarch64-unknown-linux-musl
             lib_name: libkcl.a
             lsp_build: none
+          # FreeBSD (cdylib). Cross-compiled from Linux with cargo-zigbuild;
+          # GitHub-hosted runners have no FreeBSD VM. kcl-lang/lib downloads
+          # kcl-lib-<tag>-freebsd-{amd64,arm64}.tar.gz and expects libkcl.so
+          # at the archive root. See https://github.com/kcl-lang/kcl/issues/1029.
+          # aarch64-unknown-freebsd std is not in the 1.91 toolchain the other
+          # legs use (it first shipped in 1.98), so the arm64 leg uses 1.100.
+          # Quote 1.100: YAML would otherwise read it as the float 1.1.
+          - target: freebsd-amd64
+            os: ubuntu-latest
+            lib_build: zigbuild
+            lib_target: x86_64-unknown-freebsd
+            lib_subpath: x86_64-unknown-freebsd
+            lib_name: libkcl.so
+            lsp_build: zigbuild
+            lsp_target: x86_64-unknown-freebsd
+            lsp_subpath: x86_64-unknown-freebsd
+            lsp_bin: kcl-language-server
+          - target: freebsd-arm64
+            os: ubuntu-latest
+            toolchain: "1.100"
+            lib_build: zigbuild
+            lib_target: aarch64-unknown-freebsd
+            lib_subpath: aarch64-unknown-freebsd
+            lib_name: libkcl.so
+            lsp_build: zigbuild
+            lsp_target: aarch64-unknown-freebsd
+            lsp_subpath: aarch64-unknown-freebsd
+            lsp_bin: kcl-language-server
           # macOS
           - target: darwin-amd64
             os: macos-15-intel
@@ -103,10 +131,11 @@ jobs:
       - name: Install Rust toolchain
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: 1.91
+          # freebsd-arm64 overrides this. Every other leg stays on 1.91.
+          toolchain: "${{ matrix.toolchain || '1.91' }}"
           override: true
 
-      - name: Install cargo-zigbuild (Linux glibc / musl)
+      - name: Install cargo-zigbuild (Linux glibc / musl / FreeBSD)
         if: matrix.lib_build == 'zigbuild' || matrix.lsp_build == 'zigbuild'
         shell: bash
         run: |
@@ -119,7 +148,7 @@ jobs:
         if: matrix.os == 'windows-latest'
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: "Build kcl-lib (zigbuild: Linux glibc / musl)"
+      - name: "Build kcl-lib (zigbuild: Linux glibc / musl / FreeBSD)"
         if: matrix.lib_build == 'zigbuild'
         shell: bash
         run: |
@@ -174,7 +203,7 @@ jobs:
           mkdir -p release/lib
           cp -f target/wasm32-wasip1/release/${{ matrix.lib_name }} release/lib/
 
-      - name: "Build kcl-language-server (zigbuild: Linux glibc)"
+      - name: "Build kcl-language-server (zigbuild: Linux glibc / FreeBSD)"
         if: matrix.lsp_build == 'zigbuild'
         shell: bash
         run: |
@@ -199,7 +228,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path release/language-server | Out-Null
           Copy-Item -Force "target/release/${{ matrix.lsp_bin }}" release/language-server/
 
-      - name: Package kcl-lib (Linux / macOS / WASM)
+      - name: Package kcl-lib (Linux / macOS / FreeBSD / WASM)
         if: matrix.os != 'windows-latest'
         shell: bash
         run: |
@@ -215,7 +244,7 @@ jobs:
           $tag = "${{ github.ref_name }}"
           Compress-Archive -Path release/lib/* -DestinationPath "kcl-lib-${tag}-${{ matrix.target }}.zip" -Force
 
-      - name: Package kcl-language-server (Linux / macOS)
+      - name: Package kcl-language-server (Linux / macOS / FreeBSD)
         if: (matrix.lsp_build == 'native' || matrix.lsp_build == 'zigbuild') && matrix.os != 'windows-latest'
         shell: bash
         run: |
@@ -231,7 +260,7 @@ jobs:
           $tag = "${{ github.ref_name }}"
           Compress-Archive -Path release/language-server/* -DestinationPath "kcl-language-server-${tag}-${{ matrix.target }}.zip" -Force
 
-      - name: List packaged artifacts (Linux / macOS / WASM)
+      - name: List packaged artifacts (Linux / macOS / FreeBSD / WASM)
         if: matrix.os != 'windows-latest'
         shell: bash
         run: ls -la kcl-lib-*.tar.gz kcl-language-server-*.tar.gz 2>/dev/null || true
