@@ -550,6 +550,24 @@ config: Config {
 	provider_values.attr1 = "foobar"
 }
 "#}
+// A schema attribute default that references a shared variable must be
+// copied per instance: overriding the attribute in one instance must not
+// mutate the variable or leak into other instances.
+evaluator_snapshot! {schema_3, r#"
+schema Inner:
+    x: str
+
+_default: Inner = {x: "default"}
+
+schema Outer:
+    s: Inner = _default
+
+ts: {str: Outer} = {
+    "a": {}
+    "b": {s.x: "b"}
+    "c": {}
+}
+"#}
 evaluator_snapshot! {lazy_scope_0, r#"
 b = a + c
 a = 1

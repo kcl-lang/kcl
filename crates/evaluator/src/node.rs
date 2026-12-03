@@ -613,7 +613,19 @@ impl<'ctx> TypedResultWalker<'ctx> for Evaluator<'ctx> {
                 // and run its check blocks before the entry is merged,
                 // producing spurious failures (issue kcl-lang/kcl#1979).
                 if let Some(default_expr) = &schema_attr.value {
-                    let default_value = self.walk_expr(default_expr)?;
+                    // Deep copy the default value so that the union with the
+                    // user entry below cannot mutate a shared value in place
+                    // (e.g. a variable referenced as the default), which would
+                    // leak the mutation into other schema instances and the
+                    // variable itself (assign-by-value, see kcl-lang/kcl#2080).
+                    let default_value = {
+                        let value = self.walk_expr(default_expr)?;
+                        if value.is_list_or_config() {
+                            self.value_deep_copy(&value)
+                        } else {
+                            value
+                        }
+                    };
                     let value = match &schema_attr.op {
                         Some(ast::AugOp::BitOr) => {
                             let org_value = schema_value
@@ -637,7 +649,18 @@ impl<'ctx> TypedResultWalker<'ctx> for Evaluator<'ctx> {
         } else {
             // Lazy eval for the schema attribute.
             let value = match &schema_attr.value {
-                Some(value) => self.walk_expr(value)?,
+                // Deep copy the default value so that later in-place unions
+                // on this instance cannot mutate a shared value (e.g. a
+                // variable referenced as the default) and leak into other
+                // schema instances (assign-by-value, see kcl-lang/kcl#2080).
+                Some(value) => {
+                    let value = self.walk_expr(value)?;
+                    if value.is_list_or_config() {
+                        self.value_deep_copy(&value)
+                    } else {
+                        value
+                    }
+                }
                 None => {
                     let value = self.undefined_value();
                     // When the schema has no default value and config value,
