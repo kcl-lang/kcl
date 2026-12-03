@@ -1,0 +1,95 @@
+name: Cross-compile FreeBSD release artifacts
+
+# The release workflow only runs on version tags. This job is the pull-request
+# check that the freebsd-amd64 and freebsd-arm64 archives in that matrix
+# actually link. It does not execute the binaries: the runner is Linux, and
+# cargo-zigbuild supplies FreeBSD libc.
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    name: Cross-compile ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: freebsd-amd64
+            toolchain: "1.91"
+            rust_target: x86_64-unknown-freebsd
+          # aarch64-unknown-freebsd std is not published for 1.91. Quote
+          # 1.100 so YAML does not parse it as the float 1.1.
+          - target: freebsd-arm64
+            toolchain: "1.100"
+            rust_target: aarch64-unknown-freebsd
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v3
+        with:
+          submodules: "true"
+
+      - name: Install Rust toolchain
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          override: true
+
+      - name: Install cargo-zigbuild
+        shell: bash
+        run: |
+          pip3 install ziglang
+          cargo install --locked cargo-zigbuild
+          rustup target add ${{ matrix.rust_target }}
+
+      - name: Build kcl-lib and kcl-language-server
+        shell: bash
+        run: |
+          cargo zigbuild --target ${{ matrix.rust_target }} -r -p kcl-lib
+          cargo zigbuild --target ${{ matrix.rust_target }} -r \
+            --manifest-path crates/tools/src/LSP/Cargo.toml
+          mkdir -p release/lib release/language-server
+          cp -f target/${{ matrix.rust_target }}/release/libkcl.so release/lib/
+          cp -f target/${{ matrix.rust_target }}/release/kcl-language-server release/language-server/
+
+      # Same layout as release.yaml: tar from inside the directory so the
+      # artifact sits at the archive root. kcl-lang/lib looks for libkcl.so
+      # by name anywhere in the archive.
+      - name: Package archives
+        shell: bash
+        run: |
+          TAG="v$(cargo pkgid -p kcl-api | cut -d'@' -f2)"
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          ( cd release/lib && tar -czvf "../../kcl-lib-${TAG}-${{ matrix.target }}.tar.gz" . )
+          ( cd release/language-server && tar -czvf "../../kcl-language-server-${TAG}-${{ matrix.target }}.tar.gz" . )
+
+      - name: Check the archives are FreeBSD binaries
+        shell: bash
+        run: |
+          so=release/lib/libkcl.so
+          lsp=release/language-server/kcl-language-server
+          # A Linux cdylib would need libc.so.6 and ld-linux. FreeBSD's
+          # libc soname is libc.so.7 and its dynamic linker is ld-elf.so.1.
+          readelf -d "$so" | grep -q 'libc\.so\.7'
+          readelf -d "$lsp" | grep -q 'libc\.so\.7'
+          readelf -l "$lsp" | grep -q '/libexec/ld-elf\.so\.1'
+          # Symbols the kcl-lang/lib Go loader dlopens.
+          syms="$(nm -D --defined-only "$so")"
+          for sym in kcl_service_new kcl_service_delete kcl_service_call_with_length kcl_free; do
+            echo "$syms" | grep -Eq "(^|[[:space:]])${sym}$"
+          done
+          tar -tzf "kcl-lib-${TAG}-${{ matrix.target }}.tar.gz" | grep -qx './libkcl.so'
+          tar -tzf "kcl-language-server-${TAG}-${{ matrix.target }}.tar.gz" | grep -qx './kcl-language-server'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kcl-freebsd-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            kcl-lib-${{ env.TAG }}-${{ matrix.target }}.tar.gz
+            kcl-language-server-${{ env.TAG }}-${{ matrix.target }}.tar.gz
