@@ -265,7 +265,14 @@ pub struct SchemaType {
     /// Schema decorators including self and attribute decorators.
     pub decorators: Vec<Decorator>,
     /// Schema and rule checks retained for target-language validation generation.
-    pub checks: Vec<ast::CheckExpr>,
+    ///
+    /// Shared across every copy of this type. Resolving a package rebuilds each
+    /// schema type several times and then clones it into the scope, the schema
+    /// map, and any child or mixin that embeds it. Deep-copying the check AST
+    /// on each of those copies is a fixed cost per check expression, paid even
+    /// when the schema is only imported and never instantiated
+    /// (kcl-lang/kcl#2266).
+    pub checks: Arc<Vec<ast::CheckExpr>>,
     /// Whether the schema body contains statements other than attribute
     /// definitions (e.g. `if/elif/else`, expression statements, schema attribute
     /// reassignments). Such statements may compute values for otherwise

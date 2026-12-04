@@ -28,6 +28,29 @@ const MAX_SCOPE_SCAN_COUNT: usize = 3;
 pub const MIXIN_SUFFIX: &str = "Mixin";
 pub const PROTOCOL_SUFFIX: &str = "Protocol";
 
+/// Clone a schema or rule statement's check expressions at most once.
+///
+/// [`Resolver::init_global_types`] rebuilds every schema and rule type
+/// [`MAX_SCOPE_SCAN_COUNT`] times so forward references can resolve. Each
+/// rebuild used to deep-copy every check expression into the [`SchemaType`],
+/// and every later copy of that type (scope object, `schema_mapping`, a parent
+/// embedded in a child, a mixin embedded in its host, an instance type) copied
+/// them again. Imported schemas pay that cost even when nothing instantiates
+/// them (kcl-lang/kcl#2266). The cache keeps one [`Arc`] per statement, and
+/// [`SchemaType::checks`] shares it.
+fn cached_check_exprs(
+    cache: &mut IndexMap<ast::AstIndex, Arc<Vec<ast::CheckExpr>>>,
+    stmt_id: &ast::AstIndex,
+    checks: &[ast::NodeRef<ast::CheckExpr>],
+) -> Arc<Vec<ast::CheckExpr>> {
+    if let Some(cached) = cache.get(stmt_id) {
+        return Arc::clone(cached);
+    }
+    let owned = Arc::new(checks.iter().map(|check| check.node.clone()).collect());
+    cache.insert(stmt_id.clone(), Arc::clone(&owned));
+    owned
+}
+
 impl<'ctx> Resolver<'_> {
     fn parse_schema_doc_cached(&mut self, doc: String) -> Arc<SchemaDoc> {
         if let Some(parsed) = self.ctx.parsed_doc_cache.get(&doc) {
@@ -139,7 +162,7 @@ impl<'ctx> Resolver<'_> {
                         }),
                         index_signature: None,
                         decorators: vec![],
-                        checks: vec![],
+                        checks: Arc::new(Vec::new()),
                         body_has_stmts: false,
                     };
                     self.insert_object(
@@ -157,7 +180,10 @@ impl<'ctx> Resolver<'_> {
             }
             // 2. Scan all variable type symbol
             self.init_global_var_types(true);
-            // 3. Build all schema types
+            // 3. Build all schema types. Check expressions are cloned once per
+            // statement and reused on the later scans; see [`cached_check_exprs`].
+            let mut check_cache: IndexMap<ast::AstIndex, Arc<Vec<ast::CheckExpr>>> =
+                IndexMap::default();
             for i in 0..MAX_SCOPE_SCAN_COUNT {
                 for module in modules {
                     let module = match self.program.get_module(module) {
@@ -182,6 +208,11 @@ impl<'ctx> Resolver<'_> {
                         let (start, end) = stmt.get_span_pos();
                         let schema_ty = match &stmt.node {
                             ast::Stmt::Schema(schema_stmt) => {
+                                let checks = cached_check_exprs(
+                                    &mut check_cache,
+                                    &stmt.id,
+                                    &schema_stmt.checks,
+                                );
                                 let parent_ty = self.build_schema_parent_type(schema_stmt);
                                 let protocol_ty = self.build_schema_protocol_type(schema_stmt);
                                 self.build_schema_type(
@@ -189,14 +220,21 @@ impl<'ctx> Resolver<'_> {
                                     parent_ty,
                                     protocol_ty,
                                     i == MAX_SCOPE_SCAN_COUNT - 1,
+                                    checks,
                                 )
                             }
                             ast::Stmt::Rule(rule_stmt) => {
+                                let checks = cached_check_exprs(
+                                    &mut check_cache,
+                                    &stmt.id,
+                                    &rule_stmt.checks,
+                                );
                                 let protocol_ty = self.build_rule_protocol_type(rule_stmt);
                                 self.build_rule_type(
                                     rule_stmt,
                                     protocol_ty,
                                     i == MAX_SCOPE_SCAN_COUNT - 1,
+                                    checks,
                                 )
                             }
                             _ => continue,
@@ -629,6 +667,7 @@ impl<'ctx> Resolver<'_> {
         parent_ty: Option<Box<SchemaType>>,
         protocol_ty: Option<Box<SchemaType>>,
         should_add_schema_ref: bool,
+        checks: Arc<Vec<ast::CheckExpr>>,
     ) -> SchemaType {
         let name = &schema_stmt.name.node;
         if RESERVED_TYPE_IDENTIFIERS.contains(&name.as_str()) {
@@ -1007,11 +1046,7 @@ impl<'ctx> Resolver<'_> {
             }),
             index_signature,
             decorators,
-            checks: schema_stmt
-                .checks
-                .iter()
-                .map(|check| check.node.clone())
-                .collect(),
+            checks,
             body_has_stmts,
         };
         let schema_runtime_ty = kcl_runtime::schema_runtime_type(name, &self.ctx.pkgpath);
@@ -1026,6 +1061,7 @@ impl<'ctx> Resolver<'_> {
         rule_stmt: &'ctx ast::RuleStmt,
         protocol_ty: Option<Box<SchemaType>>,
         should_add_schema_ref: bool,
+        checks: Arc<Vec<ast::CheckExpr>>,
     ) -> SchemaType {
         let name = &rule_stmt.name.node;
         if RESERVED_TYPE_IDENTIFIERS.contains(&name.as_str()) {
@@ -1167,11 +1203,7 @@ impl<'ctx> Resolver<'_> {
             }),
             index_signature,
             decorators,
-            checks: rule_stmt
-                .checks
-                .iter()
-                .map(|check| check.node.clone())
-                .collect(),
+            checks,
             body_has_stmts: false,
         }
     }

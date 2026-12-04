@@ -1442,3 +1442,163 @@ fn test_resolve_program_missing_required_attr() {
         scope.handler.diagnostics
     );
 }
+
+/// Importing schemas must not deep-copy their check expressions on every
+/// schema-type copy. v0.13.3 stored the check AST on [`SchemaType`] and
+/// cloned it for each of the repeated global-type scans, the scope object,
+/// `schema_mapping`, and every parent or mixin embedding. That was a fixed
+/// cost per check expression even when the importer never instantiated a
+/// schema (kcl-lang/kcl#2266).
+#[test]
+fn test_issue_2266_imported_schema_checks_are_shared() {
+    let sess = Arc::new(ParseSession::default());
+    let mut program = load_program(
+        sess,
+        &["./src/resolver/test_data/issue_2266/main.k"],
+        None,
+        None,
+    )
+    .unwrap()
+    .program;
+    // The repro imports the library and evaluates nothing from it, so the
+    // only diagnostic is the unused-import warning. Schema checks must still
+    // type-check.
+    let scope = resolve_program_with_opts(
+        &mut program,
+        Options {
+            lint_check: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let errors: Vec<_> = scope
+        .handler
+        .diagnostics
+        .iter()
+        .filter(|diag| diag.level == Level::Error)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "importing the library must not fail type checking: {errors:?}"
+    );
+
+    let base = schema_in_scope(&scope, "lib", "Base");
+    let child = schema_in_scope(&scope, "lib", "Child");
+    let mixin = schema_in_scope(&scope, "lib", "ExtraMixin");
+    let plain = schema_in_scope(&scope, "lib", "S0");
+    let same_len = schema_in_scope(&scope, "lib", "S1");
+    let rule = schema_in_scope(&scope, "lib", "NameRule");
+
+    assert!(!base.is_instance, "imported Base must stay a definition");
+    assert!(mixin.is_mixin);
+    assert!(rule.is_rule);
+    assert_eq!(
+        check_messages(&base),
+        vec!["name too short", "name still short"]
+    );
+    assert_eq!(check_messages(&child), vec!["age must be positive"]);
+    assert_eq!(check_messages(&mixin), vec!["extra too short"]);
+    assert_eq!(
+        check_messages(&plain),
+        vec![
+            "a0 too short (0)",
+            "a0 too short (1)",
+            "a0 too short (2)",
+            "a0 too short (3)",
+            "a0 too short (4)",
+            "a0 too short (5)",
+        ]
+    );
+    assert_eq!(
+        check_messages(&same_len),
+        vec!["a1 too short (0)", "a1 too short (1)"]
+    );
+    assert_eq!(check_messages(&rule), vec!["kept for validation"]);
+
+    // Two schemas with the same number of checks must not share one list.
+    assert!(
+        !Arc::ptr_eq(&base.checks, &same_len.checks),
+        "Base and S1 must keep distinct check expressions"
+    );
+
+    for name in ["Base", "Child", "ExtraMixin", "S0", "S1"] {
+        let in_scope = schema_in_scope(&scope, "lib", name);
+        let mapped = schema_in_mapping(&scope, "lib", name);
+        assert!(
+            Arc::ptr_eq(&in_scope.checks, &mapped.checks),
+            "{name}: scope type and schema_mapping each own a copy of the check expressions"
+        );
+        let cloned = in_scope.clone();
+        assert!(
+            Arc::ptr_eq(&in_scope.checks, &cloned.checks),
+            "{name}: SchemaType::clone deep-copied the check expressions"
+        );
+    }
+
+    let base_in_child = child.base.as_ref().expect("Child extends Base");
+    assert!(
+        Arc::ptr_eq(&base.checks, &base_in_child.checks),
+        "embedding Base in Child deep-copied Base's check expressions"
+    );
+    assert!(
+        !Arc::ptr_eq(&child.checks, &base.checks),
+        "Child must keep its own check expressions"
+    );
+    assert_eq!(child.mixins.len(), 1);
+    assert!(
+        Arc::ptr_eq(&mixin.checks, &child.mixins[0].checks),
+        "embedding ExtraMixin in Child deep-copied the mixin check expressions"
+    );
+
+    let cloned_rule = rule.clone();
+    assert!(
+        Arc::ptr_eq(&rule.checks, &cloned_rule.checks),
+        "cloning a rule type deep-copied its check expressions"
+    );
+}
+
+fn schema_in_scope(scope: &ProgramScope, pkg: &str, name: &str) -> crate::ty::SchemaType {
+    let pkg_scope = scope
+        .scope_map
+        .get(pkg)
+        .unwrap_or_else(|| {
+            panic!(
+                "package {pkg} is not in scope, have {:?}",
+                scope.scope_map.keys().collect::<Vec<_>>()
+            )
+        })
+        .borrow();
+    let obj = pkg_scope
+        .elems
+        .get(name)
+        .unwrap_or_else(|| panic!("name {name} is not in package {pkg}"))
+        .borrow();
+    assert!(
+        obj.ty.is_schema(),
+        "{pkg}.{name} resolved to {}",
+        obj.ty.ty_str()
+    );
+    obj.ty.into_schema_type()
+}
+
+fn schema_in_mapping(scope: &ProgramScope, pkg: &str, name: &str) -> crate::ty::SchemaType {
+    let key = kcl_runtime::schema_runtime_type(name, pkg);
+    scope
+        .schema_mapping
+        .get(&key)
+        .unwrap_or_else(|| panic!("schema {key} is not in schema_mapping"))
+        .borrow()
+        .clone()
+}
+
+fn check_messages(schema: &crate::ty::SchemaType) -> Vec<&str> {
+    schema
+        .checks
+        .iter()
+        .map(|check| match check.msg.as_ref().map(|msg| &msg.node) {
+            Some(ast::Expr::StringLit(lit)) => lit.value.as_str(),
+            other => panic!("check message is not a string literal: {other:?}"),
+        })
+        .collect()
+}
