@@ -1,5 +1,6 @@
 ---
 source: crates/evaluator/src/tests.rs
+assertion_line: 525
 expression: "format! (\"{}\", evaluator.run().unwrap().1)"
 ---
 VALUES_MAP:
@@ -10,6 +11,6 @@ VALUES_MAP:
 config:
   provider: '1'
   values:
-    attr1: foobar
+    attr1: foo
   provider_values:
     attr1: foobar
